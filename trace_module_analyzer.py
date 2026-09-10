@@ -47,6 +47,16 @@ PhaseDetector (prefill vs decode):
 
   5. Propagation: _propagate_phase pushes assigned phases down to any untagged
      child nodes, ensuring every node in the tree has a phase label.
+
+Agent mode (no nn.Module, SGLang speculative decode / AgentX):
+  gpu_user_annotation spans named
+    draft → step[TARGET_VERIFY bs=N] → draft_extend
+  become synthetic roots Draft / TargetVerify / DraftExtend / Extend.
+  Auto-detected when those annotations exist and nn.Module events are missing,
+  or forced with --mode agent.  Isolate the target model with
+    --phase-index target_verify
+  Isolate long-context extend (step[EXTEND toks=N]) with
+    --phase-index extend
 """
 
 import argparse
@@ -75,6 +85,132 @@ except ImportError:
 # Maximum data rows per Excel tab (excluding header).  Keeps file size
 # manageable for large traces (e.g. DeepSeek with 24K+ decoder instances).
 MAX_ROWS_PER_TAB = 1000
+
+# SGLang speculative-decoding GPU annotations.  One decode step is typically
+#   draft → step[TARGET_VERIFY bs=N] → draft_extend
+# Mixed AgentX windows also emit step[EXTEND bs=N toks=Q] (long-context
+# extend / chunked prefill) and occasional sglang.vlm.language_model_prefill.
+# Those spans overlap the tail of the next draft_extend; kernels must be
+# assigned by kind priority so fmha_fwd_hd256 stays on EXTEND.
+AGENT_CYCLE_KINDS = ("draft", "target_verify", "draft_extend")
+AGENT_PASS_KINDS = AGENT_CYCLE_KINDS + ("extend", "prefill")
+_AGENT_KIND_ALIASES = {
+    "draft": "draft",
+    "target_verify": "target_verify",
+    "targetverify": "target_verify",
+    "target": "target_verify",
+    "verify": "target_verify",
+    "draft_extend": "draft_extend",
+    "draftextend": "draft_extend",
+    "step_extend": "extend",
+    "stepextend": "extend",
+}
+_AGENT_ROOT_TYPES = {
+    "draft": "Draft",
+    "target_verify": "TargetVerify",
+    "draft_extend": "DraftExtend",
+    "extend": "Extend",
+    "prefill": "Prefill",
+}
+_AGENT_PHASE_LABEL = {
+    "draft": "decode",
+    "target_verify": "decode",
+    "draft_extend": "extend",
+    "extend": "extend",
+    "prefill": "prefill",
+}
+# Higher wins when a kernel sits in overlapping spans.  draft_extend is last
+# so an EXTEND tail that shares a timestamp with draft_extend keeps its kernels.
+_AGENT_KERNEL_PRIORITY = {
+    "extend": 50,
+    "prefill": 45,
+    "target_verify": 40,
+    "draft": 30,
+    "draft_extend": 10,
+}
+_AGENT_TOKS_RE = re.compile(r"toks?\s*=\s*(\d+)", re.I)
+
+
+def parse_agent_phase_name(name: str) -> Optional[str]:
+    """Map a gpu_user_annotation name to an agent pass kind, or None."""
+    n = (name or "").strip()
+    if n == "draft_extend":
+        return "draft_extend"
+    if n == "draft":
+        return "draft"
+    lower = n.lower()
+    if lower.startswith("step["):
+        if re.search(r"TARGET[_\s-]*VERIFY", n, re.I):
+            return "target_verify"
+        if re.search(r"\bEXTEND\b", n, re.I):
+            return "extend"
+        if re.search(r"\bPREFILL\b", n, re.I):
+            return "prefill"
+    if "language_model_prefill" in lower:
+        return "prefill"
+    return None
+
+
+def parse_agent_span_q(name: str) -> int:
+    """Query-token count from `toks=N` in a step[EXTEND ...] annotation."""
+    m = _AGENT_TOKS_RE.search(name or "")
+    return int(m.group(1)) if m else 0
+
+
+def _dedupe_nested_agent_spans(
+        spans: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop same-kind spans fully contained in a longer sibling.
+
+    SGLang emits both an outer ``step[EXTEND toks=990]`` (~100ms, all layers)
+    and an inner copy (~6ms, last layer) on the same stream.  Keeping both
+    would double-count; the outer span is the real forward.
+    """
+    by_kind: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for sp in spans:
+        by_kind[sp["kind"]].append(sp)
+    kept: List[Dict[str, Any]] = []
+    for _kind, group in by_kind.items():
+        group = sorted(group, key=lambda s: -(s["end"] - s["ts"]))
+        chosen: List[Dict[str, Any]] = []
+        for sp in group:
+            sp_dur = max(sp["end"] - sp["ts"], 1e-9)
+            if any(
+                (min(c["end"], sp["end"]) - max(c["ts"], sp["ts"]))
+                >= 0.9 * sp_dur
+                for c in chosen
+            ):
+                continue
+            chosen.append(sp)
+        kept.extend(chosen)
+    return sorted(kept, key=lambda s: s["ts"])
+
+
+def _merge_adjacent_agent_spans(
+        spans: List[Dict[str, Any]], gap_us: float = 2000.0) -> List[Dict[str, Any]]:
+    """Join same-kind, same-toks EXTEND/prefill spans that abut.
+
+    Must group by kind first: a draft_extend often sits between the outer
+    EXTEND and its last-layer copy, which would block a global consecutive merge.
+    """
+    by_kind: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for sp in spans:
+        by_kind[sp["kind"]].append(sp)
+    kept: List[Dict[str, Any]] = []
+    for kind, group in by_kind.items():
+        group = sorted(group, key=lambda s: s["ts"])
+        out: List[Dict[str, Any]] = []
+        mergeable = kind in ("extend", "prefill")
+        for sp in group:
+            if (mergeable and out
+                    and parse_agent_span_q(out[-1]["name"])
+                    == parse_agent_span_q(sp["name"])
+                    and sp["ts"] <= out[-1]["end"] + gap_us):
+                out[-1]["end"] = max(out[-1]["end"], sp["end"])
+                out[-1]["dur"] = out[-1]["end"] - out[-1]["ts"]
+                continue
+            out.append(dict(sp))
+        kept.extend(out)
+    return sorted(kept, key=lambda s: s["ts"])
 
 
 # ---------------------------------------------------------------------------
@@ -586,7 +722,9 @@ class CudaGraphCorrelator:
     _ATTN_RE = re.compile(
         r"aiter::mla_|mla_a8w8|decode_attention|flash_attn|attention|softmax"
         r"|fmha|mla_reduce|kv_cache|paged_attention|chunk_gated_delta_rule"
-        r"|fused_gdn|kn_get_mla_metadata|kn_mla_reduce|gating_delta_rule",
+        r"|fused_gdn|kn_get_mla_metadata|kn_mla_reduce|gating_delta_rule"
+        r"|_fwd_grouped_kernel|_fwd_kernel_stage|store_kvcache"
+        r"|reshape_and_cache|reduce_segments",
         re.IGNORECASE)
     _MOE_RE = re.compile(
         r"fused_moe|moe_align|topk|expert|MoeFlatmm|MoeSorting|kernel_moe_gemm"
@@ -1341,6 +1479,11 @@ class PassClassifier:
         calls.sort(key=operator.itemgetter(0))
         call_ts = [c[0] for c in calls]
         for root in roots:
+            existing = getattr(root, "_pass_info", None)
+            if isinstance(existing, dict) and existing.get("kind"):
+                if not existing.get("attn_kernels"):
+                    self._collect_kernels(root, existing)
+                continue
             root._pass_info = self._classify_root(  # type: ignore[attr-defined]
                 root, calls, call_ts)
 
@@ -3275,7 +3418,8 @@ class TraceModuleAnalyzer:
                  auto_fix_rocm: bool = True,
                  model_info: bool = False,
                  port: int = 8765,
-                 stable_detail_sheet_names: bool = False):
+                 stable_detail_sheet_names: bool = False,
+                 mode: str = "auto"):
         self.trace_path = trace_path
         self.output_path = output_path
         self.detail_modules = detail_modules or []
@@ -3288,6 +3432,7 @@ class TraceModuleAnalyzer:
         self.model_info = model_info
         self.port = port
         self.stable_detail_sheet_names = stable_detail_sheet_names
+        self.mode = mode or "auto"
 
     def run(self):
         import time as _time
@@ -3377,56 +3522,53 @@ class TraceModuleAnalyzer:
 
         # Step 2: Build module hierarchy tree
         print(f"  {_elapsed()} event categorization done")
+        agent_phases = [e for e in gpu_user_annotations
+                        if parse_agent_phase_name(e.get("name", ""))]
+        atom_phases = [e for e in gpu_user_annotations
+                       if e.get("name", "").startswith(("prefill[", "decode["))]
+        all_gpu_events = kernel_events + gpu_memcpy + gpu_memset
+        use_agent = (
+            self.mode == "agent"
+            or (self.mode == "auto" and not module_events
+                and agent_phases and kernel_events)
+        )
+        if use_agent:
+            if not agent_phases:
+                print("ERROR: --mode agent requires gpu_user_annotation spans "
+                      "named draft / step[TARGET_VERIFY ...] / draft_extend "
+                      "or step[EXTEND ...].")
+                return
+            print("\nNo nn.Module events used. Detected SGLang agent / "
+                  f"speculative-decode annotations: {len(agent_phases)} spans.")
+            print("Building synthetic hierarchy from draft / "
+                  "TARGET_VERIFY / draft_extend / EXTEND GPU annotations...")
+            roots = self._build_agent_module_tree(agent_phases, all_gpu_events)
+            del gpu_user_annotations
+            if roots:
+                print(f"  {_elapsed()} agent module hierarchy built")
+                self._emit_from_roots(roots, cpu_ops, mode, _elapsed,
+                                      cycle_summary=True)
+                return
+            print("WARNING: Agent annotations found but no GPU kernels fell "
+                  "inside those spans.")
+            if self.mode == "agent":
+                return
         if not module_events:
             # Try ATOM-style traces: gpu_user_annotation with prefill/decode spans
-            atom_phases = [e for e in gpu_user_annotations
-                           if e.get("name", "").startswith(("prefill[", "decode["))]
             if atom_phases and kernel_events:
                 print("\nNo nn.Module events found. Detected ATOM-style trace with "
                       f"{len(atom_phases)} gpu_user_annotation phase spans.")
                 print("Building synthetic module hierarchy from GPU phase annotations...")
-                roots = self._build_atom_module_tree(
-                    atom_phases, kernel_events + gpu_memcpy + gpu_memset)
+                roots = self._build_atom_module_tree(atom_phases, all_gpu_events)
                 del gpu_user_annotations
                 if roots:
-                    # Skip normal correlation — kernels already assigned to nodes
                     print(f"  {_elapsed()} ATOM module hierarchy built")
-                    phase_detector = PhaseDetector()
-                    phase_detector.detect_from_markers(roots, phase_markers)
-                    self._propagate_phase(roots)
-                    PassClassifier().classify(roots, cpu_ops)
-
-                    print(f"  {_elapsed()} phase detection done")
-                    print("\nAggregating module statistics...")
-                    aggregator = ModuleAggregator()
-                    stats_list = aggregator.aggregate(roots, mode)
-                    self._copy_phase_to_stats(roots, stats_list)
-                    stats_list = self._filter_by_phase_index(stats_list)
-
-                    print(f"  {_elapsed()} aggregation done")
-                    reporter = ReportGenerator()
-                    reporter.print_type_summary(
-                        stats_list, mode,
-                        max_detail_modules=self.max_detail_modules,
-                        detail_modules=self.detail_modules,
-                        stable_detail_sheet_names=self.stable_detail_sheet_names)
-                    self._print_detail_modules(reporter, stats_list, mode)
-                    print(f"  {_elapsed()} console output done")
-
-                    xlsx_path = self.output_path
-                    if xlsx_path:
-                        reporter.export_excel(
-                            stats_list, mode, xlsx_path,
-                            max_detail_modules=self.max_detail_modules,
-                            detail_modules=self.detail_modules,
-                            detail_instances=self.detail_instances,
-                            stable_detail_sheet_names=self.stable_detail_sheet_names)
-                        print(f"  {_elapsed()} excel export done")
+                    self._emit_from_roots(roots, cpu_ops, mode, _elapsed)
                     return
             print("\nWARNING: No nn.Module events found. Trace may not have been captured "
                   "with `with_modules=True`.")
             print("Falling back to basic kernel-only analysis.")
-            self._fallback_kernel_only(kernel_events + gpu_memcpy + gpu_memset)
+            self._fallback_kernel_only(all_gpu_events)
             return
 
         print("\nBuilding module hierarchy...")
@@ -3648,54 +3790,110 @@ class TraceModuleAnalyzer:
             return
         t0 = rows[0].ts
         print(f"\n{'=' * 106}\n  Forward passes\n{'=' * 106}")
-        print(f"  {'idx':>4}  {'root':<26} {'rel_ts(ms)':>11} {'kind':<8} "
+        print(f"  {'idx':>4}  {'root':<26} {'rel_ts(ms)':>11} {'kind':<14} "
               f"{'q':>7} {'kv':>8} {'prefix':>8}  attention kernels")
         print(f"  {'-' * 102}")
         by_name: Dict[str, int] = defaultdict(int)
         run: List[ModuleStats] = []
 
-        def flush_decode_run():
-            # decode is one CudaGraphReplay root per step -- thousands of rows
-            # that say nothing individually, so collapse each consecutive run
-            if not run:
-                return
-            names = Counter(s.name.rsplit("_", 1)[0] for s in run)
-            total = sum(s.total_kernel_time for s in run)
-            print(f"  {'':>4}  {'... decode x' + str(len(run)):<27} "
-                  f"{(run[0].ts - t0) / 1000:>10.1f} {'decode':<8} "
+        extra_kinds = {"extend", "prefill"}
+        extra_rows = [s for s in rows if s.pass_kind in extra_kinds]
+        cycle_rows = [s for s in rows if s.pass_kind in AGENT_CYCLE_KINDS]
+        if extra_rows and cycle_rows:
+            for i, s in enumerate(extra_rows):
+                attn = ", ".join(
+                    f"{n[:46]} x{c} ({d / 1000:.0f}ms)"
+                    for n, (c, d) in sorted(
+                        s.attn_kernels.items(), key=lambda kv: -kv[1][1])[:2]
+                ) or "-"
+                print(f"  {i:>4}  {s.name[:24]:<24} "
+                      f"{(s.ts - t0) / 1000:>10.1f} {s.pass_kind:<14} "
+                      f"{s.pass_q:>7} {s.pass_kv:>8} {'':>8}  {attn}")
+            print(f"  {'':>4}  {'... MTP cycle':<26} "
+                  f"{(cycle_rows[0].ts - t0) / 1000:>10.1f} {'cycle':<14} "
                   f"{'':>7} {'':>8} {'':>8}  "
-                  f"{', '.join(f'{n} x{c}' for n, c in names.most_common())} "
-                  f"({total / 1000:.0f}ms)")
-            run.clear()
+                  f"{len(cycle_rows)} roots  "
+                  + ", ".join(
+                      f"{k} x{c}" for k, c in
+                      Counter(s.pass_kind for s in cycle_rows).most_common()))
+        elif rows and all(s.pass_kind in AGENT_CYCLE_KINDS for s in rows):
+            # Alternating draft / TARGET_VERIFY / draft_extend — collapsing
+            # consecutive same-kind rows would print 300 "x1" lines.  Show the
+            # first two cycles, then the per-kind totals below.
+            cycles_shown = 0
+            last_kind = None
+            for i, s in enumerate(rows):
+                if last_kind == "draft_extend" and s.pass_kind == "draft":
+                    cycles_shown += 1
+                    if cycles_shown >= 2:
+                        rest = len(rows) - i
+                        n_cycles = max(1, len(rows) // 3)
+                        print(f"  {'':>4}  {'...':<26} "
+                              f"{(s.ts - t0) / 1000:>10.1f} {'':<14} "
+                              f"{'':>7} {'':>8} {'':>8}  "
+                              f"{rest} more roots ({n_cycles} cycles total)")
+                        break
+                last_kind = s.pass_kind
+                attn = ", ".join(
+                    f"{n[:46]} x{c} ({d / 1000:.0f}ms)"
+                    for n, (c, d) in sorted(
+                        s.attn_kernels.items(), key=lambda kv: -kv[1][1])[:1]
+                ) or "-"
+                print(f"  {i:>4}  {s.name[:24]:<24} "
+                      f"{(s.ts - t0) / 1000:>10.1f} {s.pass_kind:<14} "
+                      f"{s.pass_q:>7} {s.pass_kv:>8} {'':>8}  {attn}")
+        else:
+            collapse_kinds = {"decode", *AGENT_CYCLE_KINDS}
 
-        for i, s in enumerate(rows):
-            if s.pass_kind == "decode":
-                run.append(s)
-                continue
-            flush_decode_run()
-            occ = by_name[s.name]
-            by_name[s.name] += 1
-            kernels = ", ".join(
-                f"{n[:46]} x{c} ({d/1000:.0f}ms)"
-                for n, (c, d) in sorted(s.attn_kernels.items(),
-                                        key=lambda kv: -kv[1][1])[:2]) or "-"
-            prefix = s.pass_kv - s.pass_q if s.pass_kv else 0
-            print(f"  {i:>4}  {s.name[:24]:<24}#{occ:<2} "
-                  f"{(s.ts - t0) / 1000:>10.1f} {s.pass_kind:<8} "
-                  f"{s.pass_q:>7} {s.pass_kv:>8} {prefix:>8}  {kernels}")
-        flush_decode_run()
+            def flush_run():
+                if not run:
+                    return
+                kind = run[0].pass_kind or "decode"
+                names = Counter(s.name.rsplit("_", 1)[0] for s in run)
+                total = sum(s.total_kernel_time for s in run)
+                label = f"... {kind} x{len(run)}"
+                print(f"  {'':>4}  {label:<27} "
+                      f"{(run[0].ts - t0) / 1000:>10.1f} {kind:<14} "
+                      f"{'':>7} {'':>8} {'':>8}  "
+                      f"{', '.join(f'{n} x{c}' for n, c in names.most_common())} "
+                      f"({total / 1000:.0f}ms)")
+                run.clear()
+
+            for i, s in enumerate(rows):
+                if s.pass_kind in collapse_kinds:
+                    if run and run[0].pass_kind != s.pass_kind:
+                        flush_run()
+                    run.append(s)
+                    continue
+                flush_run()
+                occ = by_name[s.name]
+                by_name[s.name] += 1
+                kernels = ", ".join(
+                    f"{n[:46]} x{c} ({d/1000:.0f}ms)"
+                    for n, (c, d) in sorted(s.attn_kernels.items(),
+                                            key=lambda kv: -kv[1][1])[:2]) or "-"
+                prefix = s.pass_kv - s.pass_q if s.pass_kv else 0
+                print(f"  {i:>4}  {s.name[:24]:<24}#{occ:<2} "
+                      f"{(s.ts - t0) / 1000:>10.1f} {s.pass_kind:<8} "
+                      f"{s.pass_q:>7} {s.pass_kv:>8} {prefix:>8}  {kernels}")
+            flush_run()
         print()
         # One iteration yields several roots on a speculative-decoding run (the
         # target model and the draft head are separate nn.Modules), so break the
         # count down by root rather than printing a single misleading total.
-        for kind in ("prefill", "extend", "decode"):
+        seen_kinds = []
+        for kind in ("prefill", "extend", "decode") + AGENT_PASS_KINDS:
+            if kind in seen_kinds:
+                continue
+            seen_kinds.append(kind)
             group = [s for s in rows if s.pass_kind == kind]
             if not group:
                 continue
             names = Counter(s.module_type for s in group)
             print(f"  {kind:<8} {len(group):>5} roots  "
                   + ", ".join(f"{n} x{c}" for n, c in names.most_common()))
-        print("\n  Select with --phase-index prefill | extend | decode, "
+        print("\n  Select with --phase-index prefill | extend | decode | "
+              "target_verify | draft | draft_extend | step_extend, "
               "or <root>#<n> using the # column above.")
 
     @staticmethod
@@ -3723,6 +3921,10 @@ class TraceModuleAnalyzer:
                 # decode replays that happened while this pass waited on the
                 # sampler sync are a different iteration, not a companion
                 continue
+            if s.module_type in _AGENT_ROOT_TYPES.values():
+                # Agent synthetic roots (Draft / EXTEND / draft_extend) overlap
+                # in time; pulling them as companions re-mixes phases.
+                continue
             nxt = bisect.bisect_right(starts, s.ts) - 1
             if nxt < 0:
                 continue
@@ -3738,6 +3940,11 @@ class TraceModuleAnalyzer:
         val = self.phase_index
         if isinstance(val, int):
             filtered = [s for s in stats_list if s.instance_id == val]
+        elif isinstance(val, str) and val.lower().replace("-", "_") in _AGENT_KIND_ALIASES:
+            # Isolate one speculative sub-step.  Do not pull draft /
+            # draft_extend companions — that is the whole point of agent mode.
+            kind = _AGENT_KIND_ALIASES[val.lower().replace("-", "_")]
+            filtered = [s for s in stats_list if s.pass_kind == kind]
         elif val in ("prefill", "extend", "decode"):
             # Semantic selection: PassClassifier derived this from the
             # attention op's own max_seqlen_q / max_seqlen_k, not from which
@@ -3773,8 +3980,13 @@ class TraceModuleAnalyzer:
         dropped = len(stats_list) - len(filtered)
         if filtered:
             by_name = Counter(s.name for s in filtered)
-            kept = ", ".join(f"{n} x{c}" if c > 1 else n
-                             for n, c in by_name.most_common())
+            if len(filtered) <= 8:
+                kept = ", ".join(f"{n} x{c}" if c > 1 else n
+                                 for n, c in by_name.most_common())
+            else:
+                sample = next(iter(by_name))
+                kept = (f"{sample} … ({len(filtered)} roots, "
+                        f"{len(by_name)} distinct names)")
             print(f"  --phase-index {val}: kept {len(filtered)} root(s) "
                   f"[{kept}] (dropped {dropped} other roots)")
         else:
@@ -3783,6 +3995,206 @@ class TraceModuleAnalyzer:
                   f"Available: "
                   f"{', '.join(f'{n} x{c}' for n, c in avail.most_common())}")
         return filtered
+
+    def _emit_from_roots(self, roots: List[ModuleNode], cpu_ops: List[Dict],
+                         mode: str, elapsed_fn, cycle_summary: bool = False):
+        """Aggregate a pre-built (synthetic) module tree and emit reports."""
+        self._propagate_phase(roots)
+        PassClassifier().classify(roots, cpu_ops)
+
+        print(f"  {elapsed_fn()} phase detection done")
+        print("\nAggregating module statistics...")
+        aggregator = ModuleAggregator()
+        stats_list = aggregator.aggregate(roots, mode)
+        self._copy_phase_to_stats(roots, stats_list)
+        if cycle_summary:
+            self._print_agent_cycle_summary(stats_list)
+        if self.list_passes:
+            self._print_pass_table(stats_list)
+            return
+        stats_list = self._filter_by_phase_index(stats_list)
+
+        print(f"  {elapsed_fn()} aggregation done")
+        reporter = ReportGenerator()
+        reporter.print_type_summary(
+            stats_list, mode,
+            max_detail_modules=self.max_detail_modules,
+            detail_modules=self.detail_modules,
+            stable_detail_sheet_names=self.stable_detail_sheet_names)
+        self._print_detail_modules(reporter, stats_list, mode)
+        print(f"  {elapsed_fn()} console output done")
+
+        xlsx_path = self.output_path
+        if xlsx_path:
+            reporter.export_excel(
+                stats_list, mode, xlsx_path,
+                max_detail_modules=self.max_detail_modules,
+                detail_modules=self.detail_modules,
+                detail_instances=self.detail_instances,
+                stable_detail_sheet_names=self.stable_detail_sheet_names)
+            print(f"  {elapsed_fn()} excel export done")
+
+    @staticmethod
+    def _print_agent_cycle_summary(stats_list: List[ModuleStats]) -> None:
+        groups: Dict[str, List[ModuleStats]] = defaultdict(list)
+        for s in stats_list:
+            if s.pass_kind in AGENT_PASS_KINDS:
+                groups[s.pass_kind].append(s)
+        if not any(groups.values()):
+            return
+        grand = sum(s.total_kernel_time for s in stats_list) or 1.0
+        print(f"\n{'=' * 78}")
+        print("  Agent speculative cycle")
+        print(f"{'=' * 78}")
+        print(f"  {'phase':<16} {'count':>6} {'median wall us':>15} "
+              f"{'median GPU us':>14} {'GPU share':>10}")
+        print("  " + "-" * 63)
+        for kind in AGENT_CYCLE_KINDS:
+            rows = groups.get(kind) or []
+            if not rows:
+                print(f"  {kind:<16} {0:>6}")
+                continue
+            walls = sorted(max(0.0, s.end - s.ts) for s in rows)
+            gpus = sorted(s.total_kernel_time for s in rows)
+            mid = len(rows) // 2
+            gpu_sum = sum(gpus)
+            print(f"  {kind:<16} {len(rows):>6} {walls[mid]:>15,.0f} "
+                  f"{gpus[mid]:>14,.0f} {100 * gpu_sum / grand:>9.1f}%")
+        extra = [k for k in ("extend", "prefill") if groups.get(k)]
+        if extra:
+            print("  --- mixed long-context (not part of the MTP cycle) ---")
+            for kind in extra:
+                rows = groups[kind]
+                walls = sorted(max(0.0, s.end - s.ts) for s in rows)
+                gpus = sorted(s.total_kernel_time for s in rows)
+                mid = len(rows) // 2
+                qs = sorted({s.pass_q for s in rows if s.pass_q})
+                qnote = f"  toks={qs}" if qs else ""
+                print(f"  {kind:<16} {len(rows):>6} {walls[mid]:>15,.0f} "
+                      f"{gpus[mid]:>14,.0f} "
+                      f"{100 * sum(gpus) / grand:>9.1f}%{qnote}")
+        print("  Use --phase-index target_verify  (aliases: target, verify)")
+        print("       --phase-index extend | step_extend | draft | draft_extend")
+        print("       --detail-module Layer --detail-instance 15 16 17")
+
+    def _build_agent_module_tree(self, gpu_phase_events: List[Dict],
+                                 all_gpu_events: List[Dict]) -> List[ModuleNode]:
+        """Synthetic roots from SGLang agent GPU annotations.
+
+        Recognizes draft / TARGET_VERIFY / draft_extend plus step[EXTEND toks=N]
+        and language_model_prefill.  Nested same-kind spans are deduped to the
+        outer copy.  Overlapping kinds share kernels by priority (EXTEND beats
+        draft_extend) so long-context fmha_fwd is not billed to MTP extend.
+        """
+        stream_dur: Dict[int, float] = defaultdict(float)
+        for e in gpu_phase_events:
+            stream_dur[e.get("tid", 0)] += float(e.get("dur", 0) or 0)
+        primary_tid = max(stream_dur, key=stream_dur.get)  # type: ignore[arg-type]
+        raw = []
+        for e in gpu_phase_events:
+            if e.get("tid", 0) != primary_tid:
+                continue
+            kind = parse_agent_phase_name(e.get("name", ""))
+            if not kind:
+                continue
+            ts = e["ts"]
+            dur = float(e.get("dur", 0) or 0)
+            raw.append({
+                "kind": kind, "ts": ts, "end": ts + dur, "dur": dur,
+                "tid": e.get("tid", 0), "pid": e.get("pid", 0),
+                "name": e.get("name", ""),
+            })
+        spans = _merge_adjacent_agent_spans(_dedupe_nested_agent_spans(raw))
+        dropped = len(raw) - len(spans)
+        print(f"  Primary GPU stream tid={primary_tid} "
+              f"({len(spans)} of {len(gpu_phase_events)} spans"
+              + (f", dropped {dropped} nested duplicates" if dropped else "")
+              + ")")
+
+        gpu_events_sorted = sorted(all_gpu_events, key=lambda e: e.get("ts", 0))
+        assigned: List[List[Dict]] = [[] for _ in spans]
+        for k in gpu_events_sorted:
+            kts = k.get("ts", 0)
+            kend = kts + k.get("dur", 0)
+            best_i = None
+            best_key = None
+            for i, sp in enumerate(spans):
+                if sp["ts"] <= kts and kend <= sp["end"] + 1e-3:
+                    key = (_AGENT_KERNEL_PRIORITY.get(sp["kind"], 0),
+                           sp["end"] - sp["ts"])
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_i = i
+            if best_i is not None:
+                assigned[best_i].append(k)
+
+        graph_correlator = CudaGraphCorrelator.__new__(CudaGraphCorrelator)
+        graph_correlator._graph_corrs = set()
+
+        roots: List[ModuleNode] = []
+        kind_idx: Dict[str, int] = defaultdict(int)
+        kind_matched: Dict[str, int] = defaultdict(int)
+        total_matched = 0
+
+        for sp, span_kernels in zip(spans, assigned):
+            if not span_kernels:
+                continue
+            kind = sp["kind"]
+            root_id = kind_idx[kind]
+            kind_idx[kind] += 1
+            root_type = _AGENT_ROOT_TYPES[kind]
+            root = ModuleNode(
+                name=f"{root_type}_{root_id}",
+                module_type=root_type,
+                instance_id=root_id,
+                ts=sp["ts"], end=sp["end"],
+                tid=sp["tid"], pid=sp["pid"],
+            )
+            root._phase = _AGENT_PHASE_LABEL[kind]  # type: ignore[attr-defined]
+            attn: Dict[str, Tuple[int, float]] = {}
+            for k in span_kernels:
+                if _categorize_kernel(k.get("name", "")) == "attention":
+                    kn = k.get("name", "")
+                    cnt, adur = attn.get(kn, (0, 0.0))
+                    attn[kn] = (cnt + 1, adur + k.get("dur", 0))
+            root._pass_info = {  # type: ignore[attr-defined]
+                "kind": kind,
+                "q": parse_agent_span_q(sp["name"]),
+                "kv": 0,
+                "attn_kernels": attn,
+            }
+
+            kernel_names = [k.get("name", "") for k in span_kernels]
+            layer_bounds = graph_correlator._detect_layers(kernel_names)
+            for layer_i, (start, end_idx, _label) in enumerate(layer_bounds):
+                layer_kernels = span_kernels[start:end_idx]
+                if not layer_kernels:
+                    continue
+                layer_node = ModuleNode(
+                    name=f"Layer_{layer_i}",
+                    module_type="Layer",
+                    instance_id=layer_i,
+                    ts=layer_kernels[0].get("ts", 0),
+                    end=layer_kernels[-1].get("ts", 0)
+                    + layer_kernels[-1].get("dur", 0),
+                    tid=sp["tid"], pid=sp["pid"],
+                )
+                layer_node._phase = root._phase  # type: ignore[attr-defined]
+                layer_node.kernels = layer_kernels
+                total_matched += len(layer_kernels)
+                kind_matched[kind] += len(layer_kernels)
+                root.children.append(layer_node)
+            roots.append(root)
+
+        counts = ", ".join(
+            f"{_AGENT_ROOT_TYPES[k]} x{kind_idx[k]}" for k in AGENT_PASS_KINDS
+            if kind_idx[k])
+        print(f"  Built {len(roots)} iteration roots ({counts})")
+        print(f"  Matched {total_matched:,} / {len(all_gpu_events):,} GPU events"
+              + ("" if not kind_matched else "  [" + ", ".join(
+                  f"{k}={kind_matched[k]:,}" for k in AGENT_PASS_KINDS
+                  if kind_matched[k]) + "]"))
+        return roots
 
     def _build_atom_module_tree(self, gpu_phase_events: List[Dict],
                                 all_gpu_events: List[Dict]) -> List[ModuleNode]:
@@ -4152,6 +4564,12 @@ Examples:
   python trace_module_analyzer.py trace.json.gz -o report.xlsx --phase-index Prefill_0 --detail-instance 16 17 18 19
   python trace_module_analyzer.py trace.json.gz -o report.xlsx --phase-index 0  # keeps Prefill_0 + Decode_0
 
+  # AgentX / speculative-decode traces with no nn.Module events
+  python trace_module_analyzer.py trace.json.gz -o analysis_agent.xlsx --mode agent
+  python trace_module_analyzer.py trace.json.gz -o analysis_verify.xlsx --mode agent --phase-index target_verify
+  python trace_module_analyzer.py trace.json.gz -o analysis_extend.xlsx --mode agent --phase-index extend
+  python trace_module_analyzer.py trace.json.gz --mode agent --phase-index target_verify --detail-module Layer --detail-instance 15 16 17
+
   # Re-apply kernel_categories.csv to existing Excel(s) (no trace needed)
   python trace_module_analyzer.py --recategorize report.xlsx
   python trace_module_analyzer.py --recategorize b200.xlsx mi355.xlsx
@@ -4180,6 +4598,12 @@ Examples:
                         help="Instance ID(s): with one --detail-module, each value "
                              "is one tab; with several --detail-module names, give "
                              "the same number of integers (paired in order).")
+    parser.add_argument("--mode", choices=["auto", "agent", "atom"], default="auto",
+                        help="Hierarchy source when nn.Module events are missing. "
+                             "auto (default) uses agent annotations if present, else "
+                             "ATOM prefill[/decode[ spans, else kernel-only. "
+                             "agent forces draft / TARGET_VERIFY / draft_extend "
+                             "gpu_user_annotation roots.")
     parser.add_argument("--model-info", action="store_true",
                         help="Generate interactive module tree HTML visualization "
                              "and start HTTP server (requires visualize_module_tree.py)")
@@ -4187,10 +4611,11 @@ Examples:
                         help="HTTP server port for --model-info (default: 8765)")
     parser.add_argument("--phase-index", default=None,
                         help="Restrict analysis to specific forward passes. Accepts: "
-                             "prefill / extend / decode (classified from the attention "
-                             "op's seqlens, independent of which kernel ran -- run "
-                             "--list-passes to see the table); "
-                             "a root name (CudaGraphReplay_Target_0); "
+                             "prefill / extend / decode / target_verify / draft / "
+                             "draft_extend / step_extend (agent speculative "
+                             "sub-steps plus mixed step[EXTEND toks=N]; aliases: "
+                             "target, verify); "
+                             "a root name (CudaGraphReplay_Target_0, TargetVerify_0, Extend_0); "
                              "an integer index kept across roots (0); "
                              "NAME#N / NAME#N,M / NAME#N-M to pick the Nth occurrence of "
                              "a repeated root (chunked prefill emits one identically "
@@ -4258,6 +4683,7 @@ Examples:
             model_info=args.model_info,
             port=args.port,
             stable_detail_sheet_names=args.stable_detail_sheet_names,
+            mode=args.mode,
         )
         analyzer.run()
     except FileNotFoundError as e:
