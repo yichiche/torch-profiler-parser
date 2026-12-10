@@ -193,7 +193,7 @@ def main():
     parser.add_argument("file_b", help="Second analysis.xlsx")
     parser.add_argument("--label-a", default=None, help="Label for file A (default: parent dir name)")
     parser.add_argument("--label-b", default=None, help="Label for file B (default: parent dir name)")
-    parser.add_argument("-o", "--output-dir", default="/home/yichiche/agent-box/profile",
+    parser.add_argument("-o", "--output-dir", default=str(Path(__file__).resolve().parent),
                         help="Directory to save comparison report")
     args = parser.parse_args()
 

@@ -281,7 +281,7 @@ JSON with structural scores (S1-S4), per-group metrics, and overall composite sc
 
 ## Typical Benchmark Run Directory Layout
 
-Benchmark runs are stored under `/home/yichiche/benchmark_runs/`. A typical profiling run directory:
+Benchmark runs are stored under `$HOST_HOME/benchmark_runs/`. A typical profiling run directory:
 
 ```
 <version>_<hardware>_<date>_TP<N>_profile/
@@ -304,7 +304,7 @@ Benchmark runs are stored under `/home/yichiche/benchmark_runs/`. A typical prof
 
 If the user provides a path, use it directly. Otherwise, look for benchmark runs:
 ```bash
-ls /home/yichiche/benchmark_runs/
+ls $HOST_HOME/benchmark_runs/
 ```
 
 Within a run directory, profiling outputs are in the `trace_analysis/` subdirectory.
